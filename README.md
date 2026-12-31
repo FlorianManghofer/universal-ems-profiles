@@ -12,9 +12,29 @@ The signer rejects write access, overlapping registers, invalid IDs, unknown wir
 
 ## Next versions
 
-For a new supported device, add its reviewed `profiles/<id>.json`, list its ID in `catalog.json`, increase `catalog_version`, add tests or hardware evidence, then publish a new signed release. Each profile carries its own independent `version`. An update changing a profile used by an installed device is **blocked** until an explicit migration process is implemented; no register map is silently replaced.
+For a new supported device, add its reviewed `profiles/<id>.json`, list its ID in `catalog.json`, increase `catalog_version`, add tests or hardware evidence, then publish a new signed release. Each profile carries its own independent `version`. From gateway 0.2.0, installed devices keep their profile version until the new one is accepted explicitly. Older gateways block such an update. Changed content always needs a new profile `version`.
 
-This pilot supports read-only Modbus TCP profiles only. SunSpec's self-describing standard remains handled separately by its own generic adapter.
+SunSpec's self-describing standard remains handled separately by its own generic adapter.
+
+## Neue Modbus-Geräte: Schema 4
+
+Schema 4 beschreibt beliebige lesbare Modbus-Geräte (Funktion 03 und 04). Anleitung und Feldliste stehen im Hauptrepository unter `docs/modbus-profile.md`.
+
+Als Registerquelle dienen vorrangig die Vorlagen von EVCC. Entwürfe erzeugt `tools/evcc_to_profile.py` im Hauptrepository, die Aufzeichnung am Gerät `tools/record_sample.py`.
+
+Zu jedem Schema-4-Profil gehört eine Aufzeichnung vom echten Gerät unter `samples/<id>.json`. Ohne sie wird kein Release gebaut. `expected` enthält die am Gerät abgelesenen Werte, `null` steht für „nicht verfügbar“:
+
+```json
+{
+  "origin": "Gerät, Firmware, Datum",
+  "registers": { "holding": { "100": 65535, "101": 65286 }, "input": { "0": 1 } },
+  "expected": { "meter_raw_power_w": -25.0, "operating_mode": "Netzbetrieb" }
+}
+```
+
+`scripts/gateway_schema/` enthält unveränderte Kopien der Prüfregeln aus dem Gateway. Regeln nur dort ändern und danach hierher kopieren.
+
+**Vor dem ersten Release mit Schema 4** müssen alle Gateways auf 0.2.0 oder neuer sein. Ältere Versionen lehnen sonst das ganze Paket ab.
 
 ## Security and availability
 
