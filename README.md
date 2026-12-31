@@ -20,6 +20,8 @@ SunSpec's self-describing standard remains handled separately by its own generic
 
 Schema 4 beschreibt beliebige lesbare Modbus-Geräte (Funktion 03 und 04). Anleitung und Feldliste stehen im Hauptrepository unter `docs/modbus-profile.md`.
 
+Als Registerquelle dienen vorrangig die Vorlagen von EVCC. Entwürfe erzeugt `tools/evcc_to_profile.py` im Hauptrepository, die Aufzeichnung am Gerät `tools/record_sample.py`.
+
 Zu jedem Schema-4-Profil gehört eine Aufzeichnung vom echten Gerät unter `samples/<id>.json`. Ohne sie wird kein Release gebaut. `expected` enthält die am Gerät abgelesenen Werte, `null` steht für „nicht verfügbar“:
 
 ```json

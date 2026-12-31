@@ -64,6 +64,29 @@ class Register:
 
 
 @dataclass(frozen=True)
+class Sum:
+    """Calculated value: sum of measurements times factor (schema 4)."""
+    metric: str
+    label: str
+    unit: str
+    terms: tuple[tuple[str, float, bool], ...]  # metric, factor, optional
+    device_class: str | None = None
+    state_class: str | None = None
+    values: tuple[tuple[int, str], ...] = ()
+
+    def calculate(self, values: dict[str, float], unavailable: set[str]) -> float | None:
+        """None if a term is missing. An optional term counts as 0, but only if
+        the device itself reports it as not available (e.g. unused PV input)."""
+        total = 0.0
+        for metric, factor, optional in self.terms:
+            if metric in values:
+                total += values[metric] * factor
+            elif not (optional and metric in unavailable):
+                return None
+        return None if all(metric not in values for metric, _, _ in self.terms) else total
+
+
+@dataclass(frozen=True)
 class Profile:
     id: str
     name: str
@@ -79,6 +102,11 @@ class Profile:
     default_port: int = 502
     default_unit_id: int = 1
     max_read: int = 125
+    sums: tuple[Sum, ...] = ()
+
+    @property
+    def measurements(self) -> tuple:
+        return (*self.registers, *self.sums)
 
 
 def _number(value) -> bool:
@@ -223,10 +251,46 @@ def _register_v4(item: dict) -> Register:
         bit_length=bit_length, values=values, device_class=device_class, state_class=state_class)
 
 
+def _sums_v4(raw, registers: tuple[Register, ...]) -> tuple[Sum, ...]:
+    if not isinstance(raw, list) or len(raw) > 32:
+        raise ValueError("Invalid sums")
+    numeric = {r.metric: r for r in registers if not r.values}
+    result = []
+    for item in raw:
+        where = str(item.get("metric"))[:64] if isinstance(item, dict) else "sum"
+        if (not isinstance(item, dict) or {"metric", "label", "unit", "terms"} - set(item)
+                or set(item) - {"metric", "label", "unit", "terms", "device_class", "state_class"}
+                or not isinstance(item["metric"], str) or not KEY.fullmatch(item["metric"])
+                or not isinstance(item["label"], str) or not 1 <= len(item["label"]) <= 80
+                or not isinstance(item["unit"], str) or item["unit"] not in UNITS
+                or not isinstance(item["terms"], list) or not 1 <= len(item["terms"]) <= 16):
+            raise ValueError(f"{where}: invalid sum")
+        terms = []
+        for term in item["terms"]:
+            if (not isinstance(term, dict) or "metric" not in term
+                    or set(term) - {"metric", "factor", "optional"}
+                    or not isinstance(term["metric"], str) or term["metric"] not in numeric
+                    or not _number(term.get("factor", 1)) or term.get("factor", 1) == 0
+                    or type(term.get("optional", False)) is not bool):
+                raise ValueError(f"{where}: sums may only use numeric registers of this profile")
+            if numeric[term["metric"]].unit != item["unit"]:
+                raise ValueError(f"{where}: all terms need the unit of the sum")
+            terms.append((term["metric"], term.get("factor", 1), term.get("optional", False)))
+        if len({t[0] for t in terms}) != len(terms):
+            raise ValueError(f"{where}: duplicate term")
+        device_class, state_class = _classes(where, item, item["unit"], False)
+        result.append(Sum(item["metric"], item["label"], item["unit"], tuple(terms),
+                          device_class, state_class))
+    names = [m.metric for m in (*registers, *result)]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate metric names")
+    return tuple(result)
+
+
 def parse_v4(data: dict) -> Profile:
     required = {"schema_version", "id", "version", "category", "protocol",
                 "read_only", "registers", *METADATA}
-    optional = {"defaults", "min_gateway_version"}
+    optional = {"defaults", "min_gateway_version", "sums"}
     if not isinstance(data, dict) or required - set(data) or set(data) - required - optional:
         raise ValueError("Unexpected or missing profile keys")
     if data["schema_version"] != 4 or data["protocol"] != "modbus" or data["read_only"] is not True:
@@ -260,7 +324,7 @@ def parse_v4(data: dict) -> Profile:
         if reg.scale_address is not None and (reg.table, reg.scale_address) in owners:
             raise ValueError(f"{reg.metric}: scale_address overlaps a measurement")
     return Profile(
-        registers=registers, schema_version=4,
+        registers=registers, schema_version=4, sums=_sums_v4(data.get("sums", []), registers),
         default_port=defaults.get("port", 502), default_unit_id=defaults.get("unit_id", 1),
         max_read=defaults.get("max_read", 125),
         **{k: data[k] for k in ("id", "version", "category", *METADATA)})
@@ -308,6 +372,12 @@ def decode_register(raw: list[int], register: Register, scale_raw: int | None = 
     return number
 
 
+def is_marked_invalid(raw: list[int], register: Register) -> bool:
+    """The device reports "not available" with a code declared in the profile."""
+    words = raw[::-1] if register.word_order == "little" else raw
+    return int.from_bytes(struct.pack(f">{len(words)}H", *words), "big") in register.invalid
+
+
 def value_text(number: float, register: Register) -> str | None:
     return dict(register.values).get(int(number)) if register.values else None
 
@@ -320,16 +390,28 @@ def check_sample(profile: Profile, sample: dict) -> None:
         raise ValueError("Sample origin (device, firmware, date) is missing")
     memory = {(table, int(address)): value
               for table, content in sample["registers"].items() for address, value in content.items()}
-    missing = {r.metric for r in profile.registers} ^ set(sample["expected"])
+    missing = {m.metric for m in profile.measurements} ^ set(sample["expected"])
     if missing:
         raise ValueError(f"Sample and profile differ: {', '.join(sorted(missing))}")
+    decoded: dict[str, float] = {}
+    unavailable: set[str] = set()
+
+    def compare(metric: str, actual, wanted) -> None:
+        same = (actual == wanted if wanted is None or isinstance(wanted, str) or actual is None
+                else math.isclose(actual, wanted, rel_tol=1e-6, abs_tol=1e-6))
+        if not same:
+            raise ValueError(f"{metric}: decoded {actual}, expected {wanted}")
+
     for reg in profile.registers:
         raw = [memory[reg.table, a] for a in range(reg.address, reg.address + reg.words)]
         scale = memory.get((reg.table, reg.scale_address))
         actual, wanted = decode_register(raw, reg, scale), sample["expected"][reg.metric]
-        if actual is not None and reg.values:
-            actual = value_text(actual, reg)
-        same = (actual == wanted if wanted is None or isinstance(wanted, str) or actual is None
-                else math.isclose(actual, wanted, rel_tol=1e-6, abs_tol=1e-6))
-        if not same:
-            raise ValueError(f"{reg.metric}: decoded {actual}, expected {wanted}")
+        if actual is not None:
+            decoded[reg.metric] = actual
+            if reg.values:
+                actual = value_text(actual, reg)
+        elif is_marked_invalid(raw, reg):
+            unavailable.add(reg.metric)
+        compare(reg.metric, actual, wanted)
+    for item in profile.sums:
+        compare(item.metric, item.calculate(decoded, unavailable), sample["expected"][item.metric])
